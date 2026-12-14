@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use ECG-H2 in your research, please cite this release."
+title: "ECG-H2 Open Hardware Chest Patch: Hardware Design and Firmware"
+type: software
+authors:
+  - family-names: Geng
+    given-names: Zian
+    orcid: "https://orcid.org/0009-0007-0224-3021"
+version: "V1.0"
+date-released: 2026-12-14
+repository-code: "https://github.com/gitgeeg/ECG-chest-patch"
+url: "https://doi.org/10.5281/zenodo.25188782"
+doi: "10.5281/zenodo.25188782"
+license: "CC-BY-NC-SA-4.0"
+keywords:
+  - ECG
+  - respiration
+  - biomedical engineering
+  - ESP32-H2
+  - ADS1292R
+  - BMI270
+  - BLE
+abstract: >-
+  Open hardware chest patch for experimental ECG, respiration, and motion
+  acquisition using ESP32-H2, ADS1292R, and BMI270.

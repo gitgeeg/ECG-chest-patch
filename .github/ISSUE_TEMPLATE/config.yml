@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Zenodo 归档记录
+    url: https://doi.org/10.5281/zenodo.25188782
+    about: 查看 V1.0 的可引用归档与 DOI

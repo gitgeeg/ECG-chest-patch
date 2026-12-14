@@ -1,0 +1,37 @@
+{
+  "title": "ECG-H2 Open Hardware Chest Patch: Hardware Design and Firmware",
+  "description": "ECG-H2 第一版，供科研与实验验证使用。包含 ESP32-H2 固件、PC 端 BLE 接收器源码和 LCSC EDA PCB 工程文件。遇到问题，欢迎提交 GitHub Issue 或加入 QQ 群 546926675。",
+  "creators": [
+    {
+      "name": "Geng, Zian",
+      "orcid": "0009-0007-0224-3021"
+    }
+  ],
+  "license": "cc-by-nc-sa-4.0",
+  "upload_type": "software",
+  "publication_date": "2026-12-14",
+  "version": "V1.0",
+  "keywords": [
+    "ECG",
+    "respiration",
+    "biomedical engineering",
+    "ESP32-H2",
+    "ADS1292R",
+    "BMI270",
+    "BLE",
+    "open hardware"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/gitgeeg/ECG-chest-patch/tree/V1.0",
+      "relation": "isSupplementTo",
+      "resource_type": "software"
+    },
+    {
+      "identifier": "https://oshwhub.com/git-key/project_arvzjdvd",
+      "relation": "isSupplementTo",
+      "resource_type": "physicalobject"
+    }
+  ],
+  "communities": []
+}

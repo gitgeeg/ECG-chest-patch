@@ -1,0 +1,40 @@
+name: Bug report
+description: 报告可复现的功能问题
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请勿在 Issue 中上传患者数据、密钥或其他敏感信息。
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: 固件、PC 程序或 Release 版本
+      placeholder: V1.0
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境
+      description: 硬件版本、ESP-IDF/Python 版本、操作系统等
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请给出最小、可重复的步骤
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志或截图
+      description: 请先删除个人信息和敏感数据
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+    validations:
+      required: true
