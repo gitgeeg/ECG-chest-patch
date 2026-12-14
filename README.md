@@ -13,6 +13,7 @@
 | [`firmware/`](firmware/) | ESP-IDF 固件，包含板级驱动、采集任务和 BLE 服务 |
 | [`pc/`](pc/) | Python BLE 接收器、滤波与分析模块及依赖清单 |
 | [`docs/`](docs/) | 固件指南、接收器说明、项目介绍和硬件参考资料 |
+| [`hardware/`](hardware/) | Hardware PCB project source |
 
 ## 编译和烧录固件
 
@@ -45,5 +46,6 @@ python pc/ecg_ble_rx.py --cli
 - [BLE 接收器、控制协议与 CSV 格式](docs/ECG_BLE_RX.md)
 - [项目介绍](docs/描述.md)
 - [引脚图、芯片手册与第三方许可](docs/reference/)
+- [PCB hardware project](hardware/pcb/ECG-H2-PCB.epro2) (LCSC EDA)
 
 本工程用于开发和验证，不用于临床诊断。
