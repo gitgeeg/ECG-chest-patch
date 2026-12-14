@@ -1,0 +1,21 @@
+# ESP-IDF generated output
+/build/
+/firmware/build/
+/firmware/sdkconfig
+/firmware/sdkconfig.old
+
+# Python runtime and local data
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+/pc/date/
+
+# Local editor and assistant settings
+.claude/
+.codex/
+.cursor/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
