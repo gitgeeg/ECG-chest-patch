@@ -11,7 +11,7 @@ import math
 from statistics import median, stdev
 
 import numpy as np
-from scipy.signal import find_peaks
+from scipy.signal import find_peaks, firwin, lfilter
 from ecg_filters import FilterSettings, FilterPipeline, HighPass
 
 ECG_SPS = 500
@@ -21,6 +21,41 @@ ADC_POS = ADC_NEG - 1
 NEAR_RAIL = 0x7FFF00
 LSB_CH1_UV = 2 * 2.42 / (4 * (1 << 24)) * 1e6
 LSB_CH2_UV = 2 * 2.42 / (6 * (1 << 24)) * 1e6
+
+
+class FIRDecimator:
+    """Streaming linear-phase anti-alias FIR for respiration decimation."""
+    def __init__(self, ratio=10, taps=201):
+        if ratio < 2 or taps < 3 or taps % 2 == 0:
+            raise ValueError('FIR decimator requires ratio >= 2 and an odd tap count')
+        self.ratio = ratio
+        self.taps = taps
+        # Passband edge is 80% of the output Nyquist frequency.
+        self.coefficients = firwin(taps, 0.8 / ratio, window='hamming')
+        self.reset()
+
+    @property
+    def delay_samples(self):
+        return (self.taps - 1) // 2
+
+    def reset(self):
+        self.state = np.zeros(self.taps - 1, dtype=float)
+        self.next_index = None
+        self.valid_samples = 0
+
+    def process(self, index, value, valid=True):
+        """Return (delay-corrected index, value) once per ratio valid inputs."""
+        if not valid:
+            self.reset()
+            return None
+        if self.next_index is not None and index != self.next_index:
+            self.reset()
+        self.next_index = index + 1
+        output, self.state = lfilter(self.coefficients, (1.0,), (float(value),), zi=self.state)
+        self.valid_samples += 1
+        if index % self.ratio != self.ratio - 1 or self.valid_samples < self.taps:
+            return None
+        return index - self.delay_samples, float(output[0])
 
 
 @dataclass(frozen=True)

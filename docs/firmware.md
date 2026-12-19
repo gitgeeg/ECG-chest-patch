@@ -53,7 +53,7 @@
 
 - PC 工具 `pc/ecg_ble_rx.py` 的处理参数必须与固件实际采样率保持一致；
 - BMI270 初始化、25 Hz 原始 IMU 输出和温度回传；
-- GPIO2 电池 ADC 每 5 秒回传；
+- GPIO2 电池 ADC 每 5 秒采样，合并状态包每秒携带最近一次电压；
 - WS2812/LED 状态指示；
 - PC 端高通、R 波/呼吸峰、HR/呼吸率和 HRV 分析。
 
@@ -203,7 +203,7 @@ app_main
   ├─ 启动 GPIO9 关机监测，初始化队列和封包
   ├─ ble_tx_task：订阅 → 首发 SELFTEST → 同流转发数据、每 1 s 发合并 STATUS
   ├─ bmi270_task：I²C ID/配置校验 → INT1 / 轮询 → 六轴和自检
-  ├─ battery_task：校准 ADC → 每 5 秒采样 → 电池自检
+  ├─ battery_task：校准 ADC → 每 5 秒采样 → 电池自检快照由状态包每秒发送
   ├─ ecg_task：等待 ADS 上电 2 s → GPIO/SPI → 硬件与软件 RESET
   │    → 配置前 ID → 寄存器写入与回读 → OFFSETCAL 150 ms
   │    → WAKEUP / RDATAC → 配置后 ID → 注册 DRDY ISR
@@ -288,7 +288,7 @@ RDATAC 模式下，DRDY 下降沿表示新数据就绪。GPIO11 ISR 计数、记
 GPIO11 下降沿 ISR → ECG task notification
     → 读取 9 字节（ads1292r_read_data）
     → 检查 STATUS 高四位为 1100b、低 13 位为零
-    → CH1/CH2 原始点、逐点 DRDY 序号与时戳 → PC 将 CH1 10 点取均值
+    → CH1/CH2 原始点、逐点 DRDY 序号与时戳 → PC 保存 CH1 原始值，默认 FIR 抗混叠后 10:1 抽取
     → BLE DATA v3 → ecg_ble_rx.py 显示、分析和记录
 ```
 

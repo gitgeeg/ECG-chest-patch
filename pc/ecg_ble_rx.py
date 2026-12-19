@@ -3,7 +3,7 @@
 """ESP32-H2 ECG/respiration BLE monitor. UI by default; --cli for a terminal.
 
 CH2: configurable ADS rate (default 500 SPS), ECG, default high-pass 0.5 Hz.
-CH1: raw ADS samples and 10-point averages for respiration, default high-pass 0.05 Hz.
+CH1: raw ADS samples are always saved; default respiration processing uses FIR anti-alias filtering and 10:1 decimation.
 BMI270: integrated 25 Hz raw accelerometer/gyroscope packets and 5 s temperature updates.
 Optional per-channel low-pass and ECG notch have true enable/bypass switches.
 Raw, high-pass-stage and final processed data are saved into ONE
@@ -24,7 +24,7 @@ import time
 
 import ecg_control as ctl
 from ecg_filters import FilterSettings
-from ecg_signal import (Channel, PeakTracker, ECG_SPS, RESP_SPS, adc_usage,
+from ecg_signal import (Channel, FIRDecimator, PeakTracker, ECG_SPS, RESP_SPS, adc_usage,
                         LSB_CH1_UV, LSB_CH2_UV)
 
 DEVICE_NAME = 'ECG-H2'
@@ -35,6 +35,7 @@ CLOCK_SYNC_INTERVAL = 300
 DATA_V3_HEADER = struct.Struct('<IIBBBBIIQQH')
 DATA_V3_POINT_BYTES = 8
 RESP_DECIM = 10
+RESP_FIR_TAPS = 201
 BLOCK_BYTES = 33
 STATUS_STRUCT = struct.Struct('<IIBBHIIiiiiHB')
 STATUS_KEYS = ('sample_idx', 'device_ts_us', 'loff_or', 'loff_now', 'saturation_count',
@@ -71,7 +72,8 @@ STATUS_STALE_S = 8.0
 CSV_COLUMNS = ('record_type local_time sample_index sample_time_s seq device_ts_us device_utc_us ads_sps '
                'drdy_total spi_errors invalid_frames flags '
                'ch2_raw ch2_uV ch2_hp_uV ch2_filtered_uV ch2_filter_revision '
-               'ch1_raw ch1_avg_raw ch1_uV ch1_hp_uV ch1_filtered_uV ch1_filter_revision ch2_valid ch1_valid '
+               'ch1_raw ch1_resp_input ch1_resp_sample_index ch1_resp_device_ts_us ch1_resp_device_utc_us '
+               'ch1_avg_raw ch1_uV ch1_hp_uV ch1_filtered_uV ch1_filter_revision ch2_valid ch1_valid '
                'loff_now loff_or saturation_count dropped_total bad_frames '
                'ch1_min ch1_max ch2_min ch2_max battery_mv reason '
                'hr_bpm avg_hr_bpm rr_ms sdnn_ms rmssd_ms pnn50_pct nn_valid nn_rejected '
@@ -153,7 +155,8 @@ class SessionLog:
         self.writer = None
         self.last_flush = 0.0
 
-    def start(self, started, filter_configuration=None, device_configuration=None):
+    def start(self, started, filter_configuration=None, device_configuration=None,
+              respiration_configuration=None):
         if self.file is not None:
             return
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -172,8 +175,9 @@ class SessionLog:
         self.writer.writeheader()
         self.write('SESSION', started, note={
             'device': DEVICE_NAME, 'default_ecg_sps': ECG_SPS, 'default_resp_sps': RESP_SPS,
-            'schema_version': 5,
+            'schema_version': 6,
             'device_configuration': device_configuration,
+            'respiration_processing': respiration_configuration,
             'imu': {'device': 'BMI270', 'accel_odr_hz': 25, 'accel_range_g': 2,
                     'gyro_odr_hz': 25, 'gyro_range_dps': 2000,
                     'int1_gpio': 10, 'i2c_sda_gpio': 12, 'i2c_scl_gpio': 14,
@@ -185,7 +189,7 @@ class SessionLog:
             'vref_V': 2.42,
             'ch1_gain': device_configuration['ch1_gain'] if device_configuration else 4,
             'ch2_gain': device_configuration['ch2_gain'] if device_configuration else 6,
-            'ch1_transport': 'raw each edge for v3; PC display uses non-overlapping 10-point average',
+            'ch1_transport': 'raw each edge for v3; raw is always saved; default respiration uses causal FIR anti-alias then decimates 10:1',
             'device_utc_us': 'Unix UTC microseconds; blank before synchronization or for legacy firmware',
             'sample_clock_hz': 'see ads_sps per timed sample; legacy stream uses 500 Hz',
             'local_time': 'PC receive time, not device capture time',
@@ -289,6 +293,9 @@ class Sink:
         self.ecg = Channel(ECG_SPS, 0.5, settings=ecg_settings)
         self.resp = Channel(RESP_SPS, 0.05, settings=resp_settings)
         self.ecg.lsb_uv, self.resp.lsb_uv = LSB_CH2_UV, LSB_CH1_UV
+        self.resp_full_rate = False
+        self.resp_fir = FIRDecimator(RESP_DECIM, RESP_FIR_TAPS)
+        self.timed_stream_seen = False
         self.control_supported = self.control_known = self.control_busy = False
         self.control_message = '等待连接；远程 ADS 控制需要新固件。'
         self.device_state = self.device_revision = self.device_epoch = None
@@ -306,7 +313,6 @@ class Sink:
         self.clock_sync = None
         self.origin_us = None
         self.timed_config = None
-        self.resp_points = []
         self.timeline_block = None
         self.origin = None
         self.lost_blocks = self.blocks = self.samples = self.notifications = 0
@@ -401,6 +407,46 @@ class Sink:
                            'settings': channel.filter.settings.to_dict()}
                     for name, channel in (('ecg', self.ecg), ('resp', self.resp))}
 
+    def respiration_configuration(self):
+        if self.resp_full_rate:
+            return {'mode': 'full_rate_debug', 'ads_sps': self.ecg.clock_rate,
+                    'resp_sps': self.resp.fs, 'decimation': 1, 'fir_taps': 0,
+                    'group_delay_ms': 0}
+        return {'mode': 'fir_antialias_decimate', 'ads_sps': self.ecg.clock_rate,
+                'resp_sps': self.resp.fs, 'decimation': RESP_DECIM,
+                'fir_taps': RESP_FIR_TAPS,
+                'cutoff_hz': self.ecg.clock_rate * 0.4 / RESP_DECIM,
+                'group_delay_ms': round(self.resp_fir.delay_samples * 1000 / self.ecg.clock_rate, 3)}
+
+    def configure_resp_mode(self, full_rate):
+        with self.lock:
+            full_rate = bool(full_rate)
+            if full_rate and not self.timed_stream_seen:
+                raise ValueError('全速呼吸调试需要支持 v3 原始逐点数据的新固件')
+            if full_rate == self.resp_full_rate:
+                return False
+            rate = self.ecg.clock_rate
+            old = self.resp
+            settings = old.filter.settings
+            fs = rate if full_rate else rate / RESP_DECIM
+            try:
+                settings.validate(fs)
+            except ValueError:
+                settings = FilterSettings.defaults('resp')
+            self.resp_full_rate = full_rate
+            self.resp = Channel(fs, settings.hp_hz, settings=settings, clock_rate=rate)
+            self.resp.lsb_uv = old.lsb_uv
+            self.resp.filter_revision = old.filter_revision + 1
+            self.resp_fir.reset()
+            self.resp.interrupt()
+            self.b_tracker.restart()
+            self.last_analysis = -math.inf
+            configuration = self.respiration_configuration()
+            self.log.write('RESP_MODE', ads_sps=rate,
+                           note={**configuration, 'filters': self.filter_configuration()})
+            self.log.flush(force=True)
+            return True
+
     def get_filter_settings(self):
         with self.lock:
             return {'ecg': self.ecg.filter.settings, 'resp': self.resp.filter.settings}
@@ -449,7 +495,8 @@ class Sink:
 
     def _start(self, timestamp):
         if self.log.path is None:
-            self.log.start(timestamp, self.filter_configuration(), self.device_configuration())
+            self.log.start(timestamp, self.filter_configuration(), self.device_configuration(),
+                           self.respiration_configuration())
             self.log.write('LINK', timestamp, note={'state': self.connection, 'connected': self.connected})
             for when, kind, values in self.pending:
                 self.log.write(kind, when, **values)
@@ -515,7 +562,7 @@ class Sink:
     def _break(self):
         self.ecg.interrupt()
         self.resp.interrupt()
-        self.resp_points.clear()
+        self.resp_fir.reset()
 
     def _sample_time(self, index):
         return (index - self.origin) / ECG_SPS if self.origin is not None else None
@@ -528,7 +575,8 @@ class Sink:
     def _set_stream_rate(self, rate):
         if rate == self.ecg.clock_rate:
             return
-        for name, fs in (('ecg', rate), ('resp', rate / RESP_DECIM)):
+        resp_fs = rate if self.resp_full_rate else rate / RESP_DECIM
+        for name, fs in (('ecg', rate), ('resp', resp_fs)):
             old = getattr(self, name)
             settings = old.filter.settings
             try:
@@ -538,10 +586,11 @@ class Sink:
             new = Channel(fs, settings.hp_hz, settings=settings, clock_rate=rate)
             new.lsb_uv, new.filter_revision = old.lsb_uv, old.filter_revision + 1
             setattr(self, name, new)
+        self.resp_fir.reset()
         self._break()
         self.r_tracker.restart()
         self.b_tracker.restart()
-        self.log.write('RATE', ads_sps=rate, note={'resp_sps': self.resp.fs,
+        self.log.write('RATE', ads_sps=rate, note={**self.respiration_configuration(),
                        'filters': self.filter_configuration()})
 
     def timed_data(self, payload, timestamp):
@@ -556,6 +605,7 @@ class Sink:
             self.parser.malformed += 1
             return
         self._start(timestamp)
+        self.timed_stream_seen = True
         if self.next_edge is None:
             self.edge_index = seq
         else:
@@ -599,14 +649,29 @@ class Sink:
                        ch2_raw=ch2, ch2_uV=ch2 * lsb2, ch2_hp_uV=e.hp * lsb2,
                        ch2_filtered_uV=e.processed * lsb2, ch2_filter_revision=e.filter_revision,
                        ch2_valid=int(e.valid), ch1_raw=ch1, ch1_uV=ch1 * lsb1)
-            self.resp_points.append((ch1, resp_ok))
-            if len(self.resp_points) == RESP_DECIM:
-                avg = round(sum(raw for raw, _ in self.resp_points) / RESP_DECIM)
-                r = self.resp.add(index, avg, all(ok for _, ok in self.resp_points), mono_i, utc_i)
-                self.resp_points.clear()
-                self.blocks += 1
-                row.update(ch1_avg_raw=avg, ch1_hp_uV=r.hp * lsb1, ch1_filtered_uV=r.processed * lsb1,
+            if self.resp_full_rate:
+                r = self.resp.add(index, ch1, resp_ok, mono_i, utc_i)
+                row.update(ch1_resp_input=ch1, ch1_resp_sample_index=index,
+                           ch1_resp_device_ts_us=mono_i, ch1_resp_device_utc_us=utc_i,
+                           ch1_hp_uV=r.hp * lsb1,
+                           ch1_filtered_uV=r.processed * lsb1,
                            ch1_filter_revision=r.filter_revision, ch1_valid=int(r.valid))
+                self.blocks += 1
+            else:
+                decimated = self.resp_fir.process(index, ch1, resp_ok)
+                if decimated is not None:
+                    resp_index, resp_raw = decimated
+                    delay_us = round(self.resp_fir.delay_samples * 1_000_000 / rate)
+                    resp_mono = mono_i - delay_us
+                    resp_utc = utc_i - delay_us if utc_i else None
+                    r = self.resp.add(resp_index, resp_raw, True, resp_mono, resp_utc)
+                    row.update(ch1_resp_input=resp_raw, ch1_resp_sample_index=resp_index,
+                               ch1_resp_device_ts_us=resp_mono,
+                               ch1_resp_device_utc_us=resp_utc,
+                               ch1_hp_uV=r.hp * lsb1,
+                               ch1_filtered_uV=r.processed * lsb1,
+                               ch1_filter_revision=r.filter_revision, ch1_valid=int(r.valid))
+                    self.blocks += 1
             self.log.write('SAMPLE', timestamp, **row)
         self.edge_index += count
         self.samples += count
@@ -694,7 +759,10 @@ class Sink:
                            'ch2_filter_revision': e.filter_revision, 'ch2_valid': int(e.valid)}
                     if sample_no == RESP_DECIM - 1:
                         r = self.resp.add(index, raw_ch1, resp_ok)
-                        row.update(ch1_raw=raw_ch1, ch1_uV=raw_ch1 * r.lsb_uv,
+                        row.update(ch1_raw=raw_ch1, ch1_resp_input=raw_ch1,
+                                   ch1_resp_sample_index=index,
+                                   ch1_resp_device_ts_us=device_ts,
+                                   ch1_uV=raw_ch1 * r.lsb_uv,
                                    ch1_hp_uV=r.hp * r.lsb_uv, ch1_filtered_uV=r.processed * r.lsb_uv,
                                    ch1_filter_revision=r.filter_revision, ch1_valid=int(r.valid))
                     self.log.write('SAMPLE', timestamp, **row)
@@ -815,7 +883,8 @@ class Sink:
                                   ch2_filter_revision=sample.filter_revision,
                                   rr_ms=interval.milliseconds if interval else None)
                 else:
-                    values.update(ch1_raw=sample.raw, ch1_hp_uV=sample.hp * sample.lsb_uv,
+                    values.update(ch1_resp_input=sample.raw,
+                                  ch1_hp_uV=sample.hp * sample.lsb_uv,
                                   ch1_filtered_uV=sample.processed * sample.lsb_uv,
                                   ch1_filter_revision=sample.filter_revision,
                                   resp_period_s=interval.milliseconds / 1000 if interval else None)
@@ -868,6 +937,9 @@ class Sink:
                     'selftest': dict(self.last_selftest) if self.last_selftest is not None else None,
                     'selftest_fresh': selftest_fresh,
                     'clock_sync': self.clock_sync, 'ecg_sps': self.ecg.fs, 'resp_sps': self.resp.fs,
+                    'resp_full_rate': self.resp_full_rate,
+                    'resp_processing_mode': self.respiration_configuration()['mode'],
+                    'timed_stream_seen': self.timed_stream_seen,
                     'origin_us': self.origin_us, 'missing_edges': self.missing_edges,
                     'imu_fresh': imu_fresh, 'imu': dict(self.last_imu) if self.last_imu else None,
                     'imu_samples': self.imu_samples, 'imu_lost_packets': self.imu_lost_packets,
@@ -984,15 +1056,16 @@ class BleThread(threading.Thread):
             self.pending_commands[request_id] = (opcode, future)
             self.sink.command_sent(opcode, request_id, values)
             try:
-                async with asyncio.timeout(self.command_timeout):
+                async def write_and_wait():
                     await self.client.write_gatt_char(ctl.CONTROL_UUID, wire, response=True)
-                    reply = await future
+                    return await future
+                reply = await asyncio.wait_for(write_and_wait(), timeout=self.command_timeout)
                 if reply['result'] == ctl.HW_ERROR:
                     raise RuntimeError('ADS 复位 / 配置 / 回读 / 中断设置失败；详见自检。')
                 suffix = '已暂存；下次配置 ADS 时应用。' if reply['result'] == ctl.STAGED else ctl.STATE_NAMES[reply['state']]
                 self.sink.set_control_message(f'{ctl.OP_NAMES[opcode]}：设备确认 · {suffix}', busy=False)
                 return reply
-            except TimeoutError:
+            except asyncio.TimeoutError:
                 if opcode != ctl.QUERY:
                     with self.sink.lock:
                         self.sink.control_known = self.sink.stream_config_known = False
@@ -1040,8 +1113,8 @@ class BleThread(threading.Thread):
 
     async def try_sync_clock(self, client):
         try:
-            async with self.command_lock, asyncio.timeout(8):
-                await self.sync_clock(client)
+            async with self.command_lock:
+                await asyncio.wait_for(self.sync_clock(client), timeout=8)
         except Exception as error:
             with self.sink.lock:
                 self.sink._record_control_event('CLOCK_SYNC_FAILED', {'error': str(error)})
@@ -1085,7 +1158,7 @@ class BleThread(threading.Thread):
                 while not disconnected.is_set():
                     try:
                         await asyncio.wait_for(disconnected.wait(), CLOCK_SYNC_INTERVAL)
-                    except TimeoutError:
+                    except asyncio.TimeoutError:
                         await self.try_sync_clock(client)
             finally:
                 self.client = None
@@ -1163,6 +1236,7 @@ def create_window(start=True, worker_factory=BleThread):
             self.sink = Sink()
             self.worker = None
             self.filter_dialog = None
+            self.resp_mode_control = None
             self.register_dialog = None
             self.register_controls = {}
             self.register_refresh_pending = False
@@ -1418,10 +1492,15 @@ def create_window(start=True, worker_factory=BleThread):
                 self.filter_dialog.setMinimumWidth(580)
                 layout = QtWidgets.QVBoxLayout(self.filter_dialog)
                 explanation = QtWidgets.QLabel(
-                    '开关和参数即时应用：高通 → ECG 陷波 → 低通。关闭所有项即旁路。\n'
-                    '改变配置会重置该通道的检测窗口和处理状态，先重新预热；原始数据始终保存。')
+                    '呼吸默认使用 201 阶线性相位 FIR 抗混叠，再按 10:1 抽取；原始 CH1 ADC 点始终逐点保存。\n'
+                    '之后依次应用高通 → ECG 陷波 → 低通。改变设置会重置该通道并重新预热。')
                 explanation.setWordWrap(True)
                 layout.addWidget(explanation)
+                self.resp_mode_control = QtWidgets.QCheckBox('全速呼吸处理（调试）')
+                self.resp_mode_control.setToolTip(
+                    '直接以 ADS 原始采样率处理 CH1，不执行 FIR 和抽取；会增加约 10 倍呼吸处理运算。')
+                self.resp_mode_control.toggled.connect(self.apply_resp_mode)
+                layout.addWidget(self.resp_mode_control)
                 for name, title, fs in (('ecg', 'CH2 ECG', self.sink.ecg.fs),
                                        ('resp', 'CH1 呼吸', self.sink.resp.fs)):
                     box = QtWidgets.QGroupBox(title)
@@ -1483,6 +1562,8 @@ def create_window(start=True, worker_factory=BleThread):
         def load_filter_controls(self, settings):
             self.loading_filters = True
             try:
+                self.resp_mode_control.setChecked(self.sink.resp_full_rate)
+                self.resp_mode_control.setEnabled(self.sink.timed_stream_seen)
                 for name, controls in self.filter_controls.items():
                     values = settings[name].to_dict()
                     fs = getattr(self.sink, name).fs
@@ -1499,6 +1580,21 @@ def create_window(start=True, worker_factory=BleThread):
                 self.filter_dialog_rate = self.sink.ecg.fs
             finally:
                 self.loading_filters = False
+
+        def apply_resp_mode(self, full_rate):
+            if self.loading_filters:
+                return
+            try:
+                self.sink.configure_resp_mode(full_rate)
+            except ValueError as error:
+                blocker = QtCore.QSignalBlocker(self.resp_mode_control)
+                self.resp_mode_control.setChecked(self.sink.resp_full_rate)
+                del blocker
+                self.filter_error.setText(f'未应用：{error}')
+                return
+            self.load_filter_controls(self.sink.get_filter_settings())
+            self.filter_error.setText('呼吸链已重置并重新预热；原始 ADC 记录不变。')
+            self.update_display()
 
         def set_filter_control_enabled(self):
             for controls in self.filter_controls.values():
@@ -1574,6 +1670,8 @@ def create_window(start=True, worker_factory=BleThread):
                         self.load_register_controls()
             processed = self.processed_check.isChecked()
             rate, origin_us = snap['ecg_sps'], snap['origin_us']
+            if self.resp_mode_control is not None:
+                self.resp_mode_control.setEnabled(snap['timed_stream_seen'])
             if self.filter_dialog is not None and self.filter_dialog_rate != rate:
                 self.load_filter_controls(self.sink.get_filter_settings())
             def time_s(sample):
@@ -1608,7 +1706,9 @@ def create_window(start=True, worker_factory=BleThread):
                 self.r_dots.setData([], [])
             ecg_source = FilterSettings(**snap['filters']['ecg']['settings']).description() if processed else '原始值'
             resp_source = FilterSettings(**snap['filters']['resp']['settings']).description() if processed else '原始值'
-            self.resp_plot.setTitle(f'CH1 呼吸 · 10 秒滚动 · {snap["resp_sps"]:g} SPS · {resp_source}')
+            resp_mode = ('全速调试' if snap['resp_full_rate'] else
+                         'FIR ×10' if snap['timed_stream_seen'] else '旧协议 CH1')
+            self.resp_plot.setTitle(f'CH1 呼吸 · 10 秒滚动 · {snap["resp_sps"]:g} SPS · {resp_mode} · {resp_source}')
             self.ecg_plot.setTitle(f'CH2 ECG · 5 秒扫描 · {rate:g} SPS · {ecg_source}')
             battery = number(snap['battery_mv'] / 1000 if snap['battery_mv'] is not None else None, 3)
             self.selftest_label.setText('<br>'.join(selftest_lines(snap)))
