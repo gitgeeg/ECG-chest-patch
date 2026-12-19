@@ -21,11 +21,13 @@ esp_err_t ble_link_init(void);
  * Latches radio-off, stops host then deinitializes host AND controller. */
 esp_err_t ble_link_shutdown(void);
 
-/* Queue one complete packet for notification. Returns false if no client is
- * subscribed or the stack could not accept it (the packet is then dropped). */
-bool ble_link_send(const uint8_t *data, size_t len);
-
-bool ble_link_is_streaming(void);
+/* Nonzero token for the current notification subscription, 0 while idle.
+ * The TX worker binds each packet to a token so reconnects cannot drain
+ * the previous subscriber's queue. */
+uint32_t ble_link_session(void);
+/* Cached negotiated ATT notification payload capacity; safe in sensor tasks. */
+uint16_t ble_link_payload_limit(void);
+bool ble_link_send(uint32_t session, const uint8_t *data, size_t len);
 uint32_t ble_link_dropped(void);
 
 #endif /* BLE_LINK_H_ */

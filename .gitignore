@@ -3,6 +3,7 @@
 /firmware/build/
 /firmware/sdkconfig
 /firmware/sdkconfig.old
+/diagnostic/
 
 # Python runtime and local data
 __pycache__/
@@ -10,6 +11,8 @@ __pycache__/
 .venv/
 .pytest_cache/
 /pc/date/
+/pc/dist/date/
+/pc/.build/
 
 # Local editor and assistant settings
 .claude/

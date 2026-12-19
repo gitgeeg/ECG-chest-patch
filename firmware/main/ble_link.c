@@ -4,6 +4,10 @@
 
 #include <esp_log.h>
 #include <nvs_flash.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_timer.h"
+#include "stream_clock.h"
 
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -17,9 +21,12 @@ static const char *TAG = "ble_link";
 #define BLE_DEVICE_NAME "ECG-H2"
 
 static uint8_t s_own_addr_type;
+static portMUX_TYPE s_link_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_notify_handle;
-static volatile bool s_subscribed;
+static uint16_t s_payload_limit = 20;
+static bool s_subscribed;
+static uint32_t s_session;
 static volatile uint32_t s_dropped;
 static ble_control_receiver_t s_control_receiver;
 static bool s_initialized, s_host_started;
@@ -36,6 +43,31 @@ static const ble_uuid128_t s_chr_uuid =
 static const ble_uuid128_t s_control_uuid =
     BLE_UUID128_INIT(0x03, 0x00, 0xE3, 0xA1, 0x5C, 0x7B, 0x4D, 0x21,
                      0x9A, 0x3E, 0x6F, 0x10, 0x00, 0x00, 0xEC, 0x6C);
+
+static const ble_uuid128_t s_clock_uuid =
+    BLE_UUID128_INIT(0x04, 0x00, 0xE3, 0xA1, 0x5C, 0x7B, 0x4D, 0x21,
+                     0x9A, 0x3E, 0x6F, 0x10, 0x00, 0x00, 0xEC, 0x6C);
+
+static int clock_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctx, void *arg)
+{
+    (void)conn; (void)attr; (void)arg;
+    if (s_shutting_down) return BLE_ATT_ERR_UNLIKELY;
+    if (ctx->op == BLE_GATT_ACCESS_OP_READ_CHR) {
+        uint64_t now = esp_timer_get_time();
+        uint8_t wire[8];
+        for (unsigned i = 0; i < sizeof(wire); ++i) wire[i] = now >> (8 * i);
+        return os_mbuf_append(ctx->om, wire, sizeof(wire)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    uint8_t wire[16];
+    if (OS_MBUF_PKTLEN(ctx->om) != sizeof(wire)) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    if (os_mbuf_copydata(ctx->om, 0, sizeof(wire), wire) != 0) return BLE_ATT_ERR_UNLIKELY;
+    uint64_t mono = 0, utc = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        mono |= (uint64_t)wire[i] << (8 * i);
+        utc |= (uint64_t)wire[8 + i] << (8 * i);
+    }
+    return stream_clock_sync(mono, utc) ? 0 : BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+}
 
 void ble_link_set_control_receiver(ble_control_receiver_t receiver) { s_control_receiver = receiver; }
 
@@ -71,6 +103,11 @@ static const struct ble_gatt_svc_def s_gatt_svcs[] = {
                 .access_cb = gatt_access_cb,
                 .flags = BLE_GATT_CHR_F_WRITE,
             },
+            {
+                .uuid = &s_clock_uuid.u,
+                .access_cb = clock_access,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE,
+            },
             { 0 },
         },
     },
@@ -86,34 +123,50 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status == 0) {
-            s_conn_handle = event->connect.conn_handle;
-            ESP_LOGI(TAG, "connected, handle=%d", s_conn_handle);
-            /* Connection parameters: 30-50 ms interval (fewer connection events
-             * competing with the ADS acquisition task), 4 s timeout. */
+            uint16_t conn = event->connect.conn_handle;
+            taskENTER_CRITICAL(&s_link_lock);
+            s_conn_handle = conn;
+            s_subscribed = false;
+            s_payload_limit = 20;
+            taskEXIT_CRITICAL(&s_link_lock);
+            ESP_LOGI(TAG, "connected, handle=%d", conn);
+            /* Normal interactive link: 15–30 ms, no peripheral latency. */
             struct ble_gap_upd_params p = {
-                .itvl_min = 24,   /* 1.25 ms units -> 30 ms */
-                .itvl_max = 40,   /* 50 ms */
+                .itvl_min = 12,
+                .itvl_max = 24,
                 .latency = 0,
                 .supervision_timeout = 400,
                 .min_ce_len = 0,
                 .max_ce_len = 0,
             };
-            ble_gap_update_params(s_conn_handle, &p);
+            ble_gap_update_params(conn, &p);
+            (void)ble_gap_set_data_len(conn, 251, 2120);
+            (void)ble_gattc_exchange_mtu(conn, NULL, NULL);
         } else {
             start_advertising();
         }
         break;
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "disconnected, reason=%d", event->disconnect.reason);
+        taskENTER_CRITICAL(&s_link_lock);
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
         s_subscribed = false;
+        taskEXIT_CRITICAL(&s_link_lock);
         start_advertising();
         break;
     case BLE_GAP_EVENT_SUBSCRIBE:
         if (event->subscribe.attr_handle == s_notify_handle) {
-            s_subscribed = event->subscribe.cur_notify != 0;
-            ESP_LOGI(TAG, "notify %s", s_subscribed ? "enabled" : "disabled");
-            if (s_subscribed && s_control_receiver) {
+            bool enabled = event->subscribe.cur_notify != 0;
+            bool started = false;
+            taskENTER_CRITICAL(&s_link_lock);
+            if (s_conn_handle == event->subscribe.conn_handle) {
+                started = enabled && !s_subscribed;
+                s_subscribed = enabled;
+                if (started && ++s_session == 0) ++s_session;
+            }
+            taskEXIT_CRITICAL(&s_link_lock);
+            ESP_LOGI(TAG, "notify %s", enabled ? "enabled" : "disabled");
+            if (started && s_control_receiver) {
                 const ads_control_command_t query = {.opcode = ADS_CONTROL_QUERY, .request_id = 0};
                 (void)s_control_receiver(&query);
             }
@@ -123,6 +176,11 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         start_advertising();
         break;
     case BLE_GAP_EVENT_MTU:
+        taskENTER_CRITICAL(&s_link_lock);
+        if (event->mtu.conn_handle == s_conn_handle && event->mtu.channel_id == 4 && event->mtu.value >= 23) {
+            s_payload_limit = event->mtu.value - 3;
+        }
+        taskEXIT_CRITICAL(&s_link_lock);
         ESP_LOGI(TAG, "MTU=%d", event->mtu.value);
         break;
     default:
@@ -176,6 +234,10 @@ static void on_sync(void)
 
 static void on_reset(int reason)
 {
+    taskENTER_CRITICAL(&s_link_lock);
+    s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_subscribed = false;
+    taskEXIT_CRITICAL(&s_link_lock);
     ESP_LOGW(TAG, "host reset, reason=%d", reason);
 }
 
@@ -229,8 +291,11 @@ esp_err_t ble_link_init(void)
 
 esp_err_t ble_link_shutdown(void)
 {
+    taskENTER_CRITICAL(&s_link_lock);
     s_shutting_down = true; /* Disconnect/ADV_COMPLETE must not re-advertise. */
     s_subscribed = false;
+    s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    taskEXIT_CRITICAL(&s_link_lock);
     s_control_receiver = NULL;
     if (!s_initialized) return ESP_OK;
     if (s_host_started) {
@@ -245,13 +310,15 @@ esp_err_t ble_link_shutdown(void)
     /* ESP-IDF v6.0.1 deinit disables/deinitializes the controller too. */
     esp_err_t err = nimble_port_deinit();
     if (err == ESP_OK) s_initialized = false;
-    s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     return err;
 }
 
-bool ble_link_is_streaming(void)
+uint32_t ble_link_session(void)
 {
-    return !s_shutting_down && s_subscribed && s_conn_handle != BLE_HS_CONN_HANDLE_NONE;
+    taskENTER_CRITICAL(&s_link_lock);
+    uint32_t session = s_subscribed && !s_shutting_down ? s_session : 0;
+    taskEXIT_CRITICAL(&s_link_lock);
+    return session;
 }
 
 uint32_t ble_link_dropped(void)
@@ -259,18 +326,28 @@ uint32_t ble_link_dropped(void)
     return s_dropped;
 }
 
-bool ble_link_send(const uint8_t *data, size_t len)
+uint16_t ble_link_payload_limit(void)
 {
-    if (!ble_link_is_streaming() || data == NULL || len == 0) {
-        return false;
-    }
+    taskENTER_CRITICAL(&s_link_lock);
+    uint16_t limit = s_payload_limit;
+    taskEXIT_CRITICAL(&s_link_lock);
+    return limit;
+}
 
-    uint16_t conn = s_conn_handle;
+bool ble_link_send(uint32_t session, const uint8_t *data, size_t len)
+{
+    if (session == 0 || data == NULL || len == 0) return false;
+    taskENTER_CRITICAL(&s_link_lock);
+    uint16_t conn = s_subscribed && s_session == session && !s_shutting_down ?
+                    s_conn_handle : BLE_HS_CONN_HANDLE_NONE;
+    taskEXIT_CRITICAL(&s_link_lock);
+    if (conn == BLE_HS_CONN_HANDLE_NONE) return false;
     uint16_t mtu = ble_att_mtu(conn);
     size_t chunk_max = (mtu > 3) ? (size_t)(mtu - 3) : 20;
 
     size_t off = 0;
     while (off < len) {
+        if (ble_link_session() != session) return false;
         size_t n = len - off;
         if (n > chunk_max) {
             n = chunk_max;

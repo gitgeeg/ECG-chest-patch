@@ -3,7 +3,7 @@
 Per-channel high-pass, optional low-pass and ECG notch are independently
 configurable. Detection thresholds/peak selection are not extra waveform
 filters. Raw codes are never modified. Sample indices for both channels use
-the 500 Hz ECG clock.
+the configured ADS sample clock.
 """
 from collections import deque
 from dataclasses import dataclass
@@ -33,6 +33,8 @@ class Sample:
     filtered: float | None = None
     filter_revision: int = 0
     lsb_uv: float | None = None
+    mono_us: int | None = None
+    utc_us: int | None = None
 
     @property
     def processed(self):
@@ -40,19 +42,20 @@ class Sample:
 
 
 class Channel:
-    def __init__(self, fs, cutoff, warmup=2.0, settings=None):
+    def __init__(self, fs, cutoff, warmup=2.0, settings=None, clock_rate=ECG_SPS):
         self.fs = fs
+        self.clock_rate = clock_rate
         self.lsb_uv = None
-        self.stride = ECG_SPS // fs
+        self.stride = round(clock_rate / fs)
         self.filter = FilterPipeline(fs, settings or FilterSettings(
-            hp_hz=cutoff, lp_hz=40.0 if fs == ECG_SPS else 2.0))
+            hp_hz=cutoff, lp_hz=40.0 if self.stride == 1 else 2.0))
         self.filter_revision = 0
-        self.samples = deque(maxlen=fs * 60 + 1)
+        self.samples = deque(maxlen=round(fs * 60) + 1)
         self.segment = 0
         self.last_index = None
         self.input_valid = False
         self.started = None
-        self.warmup = round(warmup * ECG_SPS)
+        self.warmup = round(warmup * clock_rate)
 
     def configure(self, settings):
         replacement = FilterPipeline(self.fs, settings)
@@ -69,7 +72,7 @@ class Channel:
         self.input_valid = False
         self.started = None
 
-    def add(self, index, raw, valid=True):
+    def add(self, index, raw, valid=True, mono_us=None, utc_us=None):
         if self.last_index is not None and index - self.last_index != self.stride:
             self.interrupt()
         source_valid = valid and -NEAR_RAIL < raw < NEAR_RAIL
@@ -87,7 +90,8 @@ class Channel:
             hp, filtered = self.filter.step(raw)
             usable = index - self.started >= self.warmup
         self.last_index = index
-        sample = Sample(index, raw, hp, usable, self.segment, filtered, self.filter_revision, self.lsb_uv)
+        sample = Sample(index, raw, hp, usable, self.segment, filtered, self.filter_revision, self.lsb_uv,
+                        mono_us, utc_us)
         self.samples.append(sample)
         return sample
 
@@ -95,7 +99,7 @@ class Channel:
         if not self.samples or not self.samples[-1].valid:
             return []
         last = self.samples[-1]
-        low = last.index - seconds * ECG_SPS
+        low = last.index - seconds * self.clock_rate
         out = []
         for sample in reversed(self.samples):
             if not sample.valid or sample.segment != last.segment or sample.index < low:
@@ -167,17 +171,19 @@ class PeakTracker:
         if self.polarity is None:
             self.polarity = max(candidates, key=lambda p: candidates[p][1])
         positions = candidates[self.polarity][0]
-        confirmed = tail[-1].index - round(ECG_SPS * (0.12 if ecg else 3.0))
+        confirmed = tail[-1].index - round(channel.clock_rate * (0.12 if ecg else 3.0))
         events = []
         for position in positions:
             sample = tail[position]
             if not self.watermark < sample.index <= confirmed:
                 continue
-            if self.previous is not None and sample.index - self.previous.index < ECG_SPS * (0.28 if ecg else 1.0):
+            if self.previous is not None and sample.index - self.previous.index < channel.clock_rate * (0.28 if ecg else 1.0):
                 continue
             interval = None
             if self.previous is not None:
-                ms = (sample.index - self.previous.index) * 1000 / ECG_SPS
+                ms = ((sample.mono_us - self.previous.mono_us) / 1000
+                      if sample.mono_us is not None and self.previous.mono_us is not None
+                      else (sample.index - self.previous.index) * 1000 / channel.clock_rate)
                 valid = (300 <= ms <= 2000) if ecg else (1000 <= ms <= 15000)
                 if ecg:
                     recent = [i.milliseconds for i in list(self.intervals)[-5:]
@@ -194,8 +200,8 @@ class PeakTracker:
         self.watermark = max(self.watermark, confirmed)
         return events
 
-    def metrics(self, latest_index, source_ok=True):
-        cutoff = latest_index - 60 * ECG_SPS
+    def metrics(self, latest_index, source_ok=True, clock_rate=ECG_SPS):
+        cutoff = latest_index - 60 * clock_rate
         intervals = [i for i in self.intervals if i.index >= cutoff]
         good = [i for i in intervals if i.valid]
         result = {'total_peaks': self.total, 'polarity': self.polarity,
@@ -205,7 +211,7 @@ class PeakTracker:
                  if a.valid and b.valid and a.segment == b.segment]
         current = [i for i in intervals if i.segment == self.segment]
         recent_good = [i for i in current if i.valid]
-        age = (latest_index - self.previous.index) / ECG_SPS if self.previous else math.inf
+        age = (latest_index - self.previous.index) / clock_rate if self.previous else math.inf
         if self.kind == 'ecg':
             live = (source_ok and age < 3 and current and current[-1].valid)
             result.update(hr_bpm=60000 / current[-1].milliseconds if live else None,

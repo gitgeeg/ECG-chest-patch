@@ -7,6 +7,7 @@
 #include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -27,6 +28,7 @@ static int8_t s_last_api_error;
 static esp_err_t s_last_i2c_error;
 static portMUX_TYPE s_isr_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t s_int1_events, s_coalesced_events;
+static uint64_t s_int1_us;
 
 static void IRAM_ATTR int1_isr(void *arg)
 {
@@ -34,6 +36,7 @@ static void IRAM_ATTR int1_isr(void *arg)
     BaseType_t wake = pdFALSE;
     BaseType_t given = xSemaphoreGiveFromISR(s_ready, &wake);
     portENTER_CRITICAL_ISR(&s_isr_mux);
+    s_int1_us = esp_timer_get_time();
     ++s_int1_events;
     if (given != pdTRUE) ++s_coalesced_events;
     portEXIT_CRITICAL_ISR(&s_isr_mux);
@@ -295,6 +298,14 @@ fail:
 bool bmi270_driver_wait_data_ready(uint32_t timeout_ms)
 {
     return s_ready && xSemaphoreTake(s_ready, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+}
+
+uint64_t bmi270_driver_last_irq_us(void)
+{
+    portENTER_CRITICAL(&s_isr_mux);
+    uint64_t us = s_int1_us;
+    portEXIT_CRITICAL(&s_isr_mux);
+    return us;
 }
 
 bool bmi270_driver_read(bmi270_data_t *out)

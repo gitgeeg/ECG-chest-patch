@@ -11,10 +11,13 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 # Integrated ADS1292R ECG/BLE + BMI270 image.
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
-# CONFIG_BT_NIMBLE_ROLE_CENTRAL is not set
+# Enables GATT-client MTU exchange on the peripheral connection; no scanning.
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
+CONFIG_BT_NIMBLE_GATT_CLIENT=y
 # CONFIG_BT_NIMBLE_ROLE_OBSERVER is not set
 CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247
 CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
 
-# CPU frequency (H2 selectable steps: 16/32/48/64/96 MHz; 48 is the lowest safe step >= 40 for BLE)
-CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_48=y
+# Keep active sampling independent of automatic sleep and CPU scaling.
+# CONFIG_PM_ENABLE is not set
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_96=y

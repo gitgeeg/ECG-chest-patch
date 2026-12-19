@@ -44,6 +44,7 @@ void bmi270_driver_deinit(void);
 bool bmi270_driver_power_down(void);
 bool bmi270_driver_start_data_ready_int(void);
 bool bmi270_driver_wait_data_ready(uint32_t timeout_ms);
+uint64_t bmi270_driver_last_irq_us(void);
 bool bmi270_driver_read(bmi270_data_t *out);
 bool bmi270_driver_read_temp(int16_t *temp_c100);
 bool bmi270_driver_diagnostics(bmi270_diagnostics_t *out);

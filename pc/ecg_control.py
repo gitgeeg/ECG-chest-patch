@@ -6,12 +6,16 @@ CONTROL_UUID = '6cec0000-106f-3e9a-214d-7b5ca1e30003'
 VERSION = 1
 QUERY, START, STOP, SET_REGISTERS = 1, 2, 3, 4
 OK, STAGED, HW_ERROR = 0, 1, 2
-STOPPED, RUNNING, FAULT = 0, 1, 2
-STATE_NAMES = {STOPPED: '已停止（ADS 未配置）', RUNNING: '正在传输', FAULT: '配置失败（ADS 已停止）'}
+STOPPED, RUNNING, FAULT, STARTING = 0, 1, 2, 3
+STATE_NAMES = {STOPPED: '已停止（ADS 未配置）', RUNNING: '正在传输',
+               FAULT: 'ADS 故障（详见自检）', STARTING: '正在启动（详见自检）'}
+NOT_RUNNING = (STOPPED, FAULT, STARTING)
 OP_NAMES = {QUERY: '读取设备配置', START: '开始传输', STOP: '停止传输', SET_REGISTERS: '修改寄存器'}
 COMMAND_HEADER = struct.Struct('<BBHB')
 REPLY_HEADER = struct.Struct('<BBHBBIIB')
 REPLY_SIZE = 29
+REPLY_SIZES = (29, 31)
+SAMPLE_RATES = (125, 250, 500, 1000)
 
 @dataclass(frozen=True)
 class Register:
@@ -28,6 +32,7 @@ REGISTERS = (
     Register('LOFF_SENS', 7, 0x00, '脱落检测输入 / 极性；bits7:6=00'),
     Register('RESP1', 9, 0xF2, '呼吸调制 / 解调 / 相位 / 时钟；bit1 必须为 1'),
     Register('RESP2', 10, 0x83, '偏移校准 / 呼吸频率 / RLD 参考；bits6:3=0000，bit0=1'),
+    Register('CONFIG1', 1, 0x02, '连续采样率：0=125，1=250，2=500，3=1000 SPS'),
 )
 BY_ADDRESS = {r.address: r for r in REGISTERS}
 BY_NAME = {r.name: r for r in REGISTERS}
@@ -40,7 +45,9 @@ def validate_register(address, value):
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 255:
         raise ValueError('寄存器值必须是 0x00–0xFF 的整数')
     valid = True
-    if address == 3:
+    if address == 1:
+        valid = value < len(SAMPLE_RATES)
+    elif address == 3:
         valid = value & 0x12 == 0x10
     elif address in (4, 5):
         valid = (value >> 4) & 7 != 7 and value & 15 <= 9 and (not value & 0x80 or value & 15 == 1)
@@ -81,8 +88,8 @@ def encode_command(opcode, request_id, registers=None):
     if isinstance(request_id, bool) or not isinstance(request_id, int) or not 1 <= request_id <= 65535:
         raise ValueError('请求序号必须是 1–65535')
     values = normalize_registers(registers or {})
-    if (opcode == SET_REGISTERS and not 1 <= len(values) <= 7) or (opcode != SET_REGISTERS and values):
-        raise ValueError('只有 SET 命令允许携带 1–7 个寄存器')
+    if (opcode == SET_REGISTERS and not 1 <= len(values) <= 8) or (opcode != SET_REGISTERS and values):
+        raise ValueError('只有 SET 命令允许携带 1–8 个寄存器')
     out = bytearray(COMMAND_HEADER.pack(VERSION, opcode, request_id, len(values)))
     for address in sorted(values):
         out.extend((address, values[address]))
@@ -90,10 +97,11 @@ def encode_command(opcode, request_id, registers=None):
 
 
 def decode_reply(payload):
-    if len(payload) != REPLY_SIZE:
+    if len(payload) not in REPLY_SIZES:
         raise ValueError('设备控制回复长度错误')
     version, opcode, request_id, result, state, revision, epoch, count = REPLY_HEADER.unpack_from(payload)
-    if version != VERSION or opcode not in OP_NAMES or result not in (OK, STAGED, HW_ERROR) or state not in STATE_NAMES or count != 7:
+    if (version != VERSION or opcode not in OP_NAMES or result not in (OK, STAGED, HW_ERROR)
+            or state not in STATE_NAMES or count != (len(payload) - REPLY_HEADER.size) // 2):
         raise ValueError('设备控制回复字段错误')
     registers = {}
     for offset in range(REPLY_HEADER.size, len(payload), 2):
@@ -101,7 +109,7 @@ def decode_reply(payload):
         if address in registers:
             raise ValueError('设备回复寄存器重复')
         registers[address] = validate_register(address, value)
-    if set(registers) != set(BY_ADDRESS):
+    if set(registers) != (set(BY_ADDRESS) if count == 8 else set(BY_ADDRESS) - {1}):
         raise ValueError('设备回复缺少白名单寄存器')
     return {'opcode': opcode, 'request_id': request_id, 'result': result, 'state': state,
             'revision': revision, 'epoch': epoch, 'registers': registers}
@@ -115,6 +123,10 @@ def parse_cli_command(line):
     parts = line.strip().split()
     if not parts:
         return None
+    if parts[0].lower() == 'rate':
+        if len(parts) != 2 or not parts[1].isdigit() or int(parts[1]) not in SAMPLE_RATES:
+            raise ValueError('用法：rate 125|250|500|1000')
+        return SET_REGISTERS, {1: SAMPLE_RATES.index(int(parts[1]))}
     opcode = {'query': QUERY, 'start': START, 'stop': STOP, 'set': SET_REGISTERS}.get(parts[0].lower())
     if opcode is None:
         raise ValueError('命令：query / start / stop / set RESP1=0xF2 CH1SET=0x40 ...')

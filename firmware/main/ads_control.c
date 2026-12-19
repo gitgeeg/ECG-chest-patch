@@ -2,8 +2,10 @@
 #include <string.h>
 
 /* Wire order: LOFF, CH1SET, CH2SET, RLD_SENS, LOFF_SENS, RESP1, RESP2. */
-const uint8_t ads_control_addresses[ADS_CONTROL_REG_COUNT] = {3, 4, 5, 6, 7, 9, 10};
-static const uint8_t defaults[ADS_CONTROL_REG_COUNT] = {0xF9, 0x40, 0x00, 0xAC, 0x00, 0xF2, 0x83};
+const uint8_t ads_control_addresses[ADS_CONTROL_REG_COUNT] = {3, 4, 5, 6, 7, 9, 10, 1};
+static const uint8_t defaults[ADS_CONTROL_REG_COUNT] = {0xF9, 0x40, 0x00, 0xAC, 0x00, 0xF2, 0x83, 0x02};
+
+uint16_t ads_control_sps(const ads_control_config_t *config) { return 125U << config->values[ADS_CONTROL_REG_COUNT - 1]; }
 
 void ads_control_defaults(ads_control_config_t *config) { memcpy(config->values, defaults, sizeof(defaults)); }
 int ads_control_reg_index(uint8_t address)
@@ -15,6 +17,7 @@ int ads_control_reg_index(uint8_t address)
 bool ads_control_valid_register(uint8_t address, uint8_t value)
 {
     switch (address) {
+    case 1: return value <= 3; /* Continuous 125/250/500/1000 SPS; higher rates not qualified. */
     case 3: return (value & 0x12) == 0x10; /* LOFF fixed bits 4=1, 1=0. */
     case 4: case 5:
         return ((value >> 4) & 7) != 7 && (value & 15) <= 9 &&

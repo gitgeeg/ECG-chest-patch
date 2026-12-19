@@ -64,7 +64,7 @@
 
 ### 2.1 环境与目标
 
-- 目标芯片：`esp32h2`，板载 4 MB Flash；固件默认 CPU 频率为 48 MHz。
+- 目标芯片：`esp32h2`，板载 4 MB Flash；固件默认 CPU 频率为 96 MHz。
 - 使用 ESP-IDF v6.0.1，先从 ESP-IDF 终端加载工具环境。
 - 控制台：USB Serial/JTAG。
 
@@ -86,14 +86,44 @@ idf.py -C firmware build
 idf.py -C firmware -p COMx flash monitor
 ```
 
-### 2.4 预期启动顺序
+### 2.4 合并镜像与网页烧录
+
+仓库根目录下的 `firmware/ECG-H2_firmware_merged.bin` 是 ESP-IDF 根据当前 bootloader、分区表和应用生成的完整 RAW 镜像，地址布局从 `0x0` 开始。构建或固件变更后，用以下命令重新生成：
+
+```powershell
+idf.py -C firmware build
+idf.py -C firmware merge-bin -o ../ECG-H2_firmware_merged.bin -f raw 0x0 build/bootloader/bootloader.bin 0x8000 build/partition_table/partition-table.bin 0x10000 build/ads1292r_esp_h2.bin
+```
+
+使用 [WelinkLab Flasher](https://flasher.welinklab.com/) 烧录：
+
+1. 用 USB 连接 ESP32-H2，并关闭占用该串口的串口监视器。
+2. 在网页连接设备，选择 `ESP32-H2` 芯片和对应的串口。
+3. 添加 `firmware/ECG-H2_firmware_merged.bin`，将烧录地址设为 `0x0`。
+4. 开始烧录，等待网页报告完成后复位开发板。
+
+这是合并镜像，文件只需添加一次并从 `0x0` 写入；不要把它当作单独的应用镜像写到 `0x10000`。若网页无法连接设备，可改用 ESP-IDF 命令 `idf.py -C firmware -p COMx flash monitor`。
+
+### 2.5 构建 Windows 电脑端 EXE
+
+在仓库根目录使用 Python 3.10 或更新版本：
+
+```powershell
+python -m venv pc/.venv
+pc/.venv/Scripts/python.exe -m pip install -r pc/requirements-ecg.txt pyinstaller
+pc/.venv/Scripts/python.exe -m PyInstaller --noconfirm --clean --onefile --windowed --name ECG-H2 --distpath pc/dist --workpath pc/.build --specpath pc/.build pc/ecg_ble_rx.py
+```
+
+生成文件为 `pc/dist/ECG-H2.exe`。运行时同目录会创建 `date/` 保存采集 CSV；构建完成后可直接把 EXE 复制到使用电脑。若 Windows 安全软件拦截首次启动，请按本机策略确认后运行。
+
+### 2.6 预期启动顺序
 
 完整初始化步骤见[第 4.2 节](#42-初始化流程)。上电或复位后，外部可观察到：
 
-1. 首先启动 GPIO9 关机监测（内部上拉，低电平消抖 60 ms），随后 BLE 初始化并广播 `ECG-H2`；GPIO13 在进入 RUNNING 前保持低电平；
-2. 约等待 2 秒后，固件开始初始化 ADS1292R，写寄存器并回读校验；
-3. ECG 任务注册并启用 GPIO11 下降沿中断，再发送 `SDATAC → START (0x08) → RDATAC`；GPIO23 始终保持低电平；
-4. 成功发送启动命令后进入 RUNNING，GPIO13 按高 2 秒、低 2 秒循环；有效数据帧通过 BLE 回传，USB 默认输出初始化及 `ADS DRDY:` 诊断日志。
+1. 先启动 GPIO9 关机监测（内部上拉，低电平消抖 60 ms），创建 BLE TX、BMI270、电池和 ADS 各自的任务，再开始 BLE 广播；传感器故障不会阻止广播和其他传感器运行。
+2. ADS 任务独立等待约 2 秒供电稳定，然后配置 ADS1292R。验证配置前后的 ID、寄存器回读，完成校准并注册 GPIO11 下降沿 ISR。
+3. ADS 配置完成后等 0.5 秒，启用 DRDY 中断并发送 `SDATAC → START (0x08) → RDATAC`。GPIO23 始终保持低电平；DRDY 没到或数据无效时，每 0.5 秒重发，次数不限。
+4. 收到 GPIO11 下降沿并读到有效帧后才进入 RUNNING，GPIO13 按高 2 秒、低 2 秒循环。BLE 客户端每次订阅先收到自检快照，之后收普通数据和后续自检更新。
 
 从 `app_main` 开始到最终成功日志出现数秒延迟属于正常初始化流程。
 
@@ -107,7 +137,7 @@ idf.py -C firmware -p COMx flash monitor
 |---|---:|---|---|
 | CS | GPIO1 | ESP → ADS | 软件手动片选，低有效；完整 SPI 事务期间保持低 |
 | RESET / PWDN | GPIO0 | ESP → ADS | 硬件复位，初始化时拉低约 1 s；正常运行保持高，GPIO9 关机后持续保持低进入掉电模式 |
-| DRDY | GPIO11 | ADS → ESP | 数据就绪，低有效，下降沿中断；超时低电平轮询仅用于诊断 |
+| DRDY | GPIO11 | ADS → ESP | 数据就绪，低有效，下降沿中断；无下降沿不按正常采样处理 |
 | SCLK | GPIO4 | ESP → ADS | SPI 时钟 |
 | DOUT / MISO | GPIO3 | ADS → ESP | SPI 数据输入 |
 | DIN / MOSI | GPIO5 | ESP → ADS | SPI 数据输出和读数据时的时钟填充值 |
@@ -131,7 +161,7 @@ GPIO26/GPIO27 属于 ESP32-H2 USB-Serial/JTAG 功能，不应改作普通 GPIO�
 
 - **START 使用 SPI 命令模式：** GPIO23 在复位、配置和采集期间始终保持低电平。ECG 任务注册并启用 GPIO11 下降沿中断后，先检查 START pad 为低，再发送 `SDATAC (0x11) → START (0x08) → RDATAC (0x10)`。命令沿用 ESP 硬件 SPI，不改为 GPIO bit-bang；事务间保留至少 4 个 ADS 时钟周期的余量。发送成功只说明 SPI 事务完成，仍需用 DRDY 和有效帧确认转换。
 - **DRDY 低有效：** ADS 的 GPIO11 下降沿通知 ECG 任务；SPI 不在 ISR 内执行。BMI270 使用 GPIO10，两个传感器共用 GPIO ISR 服务，但有各自的 handler 和计数。
-- **GPIO13 运行状态：** ECG 任务在 RUNNING 状态下按高 2 秒、低 2 秒交替驱动；STOP / FAULT 时保持低。GPIO13 不代表 DRDY，也不代表数据已经正常接收。
+- **GPIO13 运行状态：** 收到 DRDY 并验证有效帧才进入 RUNNING，按高 2 秒、低 2 秒交替驱动；启动中、停止和故障时保持低。GPIO13 不表示 PC 已收到数据。
 
 输出引脚启用了输入回读，START / RESET 实际 ESP pad 电平会打印到日志中。SPI 命令模式下 `START GPIO23=0`、`RESET GPIO0=1` 是正常运行电平；ESP pad 回读不能替代 ADS 实际管脚测量。
 
@@ -170,27 +200,19 @@ USB 日志会先输出 `GPIO9 LOW: shutdown latched`，最终输出 `POWER OFF: 
 
 ```text
 app_main
-  ├─ 启动 GPIO9 锁定关机监测；后续初始化在安全边界响应请求
-  ├─ 初始化 BLE 并广播 ECG-H2
-  ├─ 等待 ADS 上电 2000 ms
-  ├─ ads1292r_init()
-  │    ├─ 配置 CS / RESET / DRDY，START(GPIO23) 保持 LOW
-  │    ├─ 初始化 SPI2_HOST：Mode 1、命令 500 kHz / 数据 1 MHz、手动 CS
-  │    ├─ 硬件 RESET → SDATAC → 软件 RESET → SDATAC
-  │    ├─ 读取并校验 ID
-  │    ├─ 写入 CONFIG1～GPIO，回读校验
-  │    ├─ OFFSETCAL，等待 150 ms
-  │    └─ WAKEUP → RDATAC，返回时 START 仍为 LOW
-  ├─ 再次检查 ID（仍未开始转换）
-  ├─ 创建 BLE TX 队列/任务、BMI270、电池和 ECG 任务
-  └─ ecg_task
-       ├─ 注册 GPIO11 下降沿 ISR，逐项检查返回值
-       ├─ 启用 GPIO11 中断 → START pad 检查 LOW → SDATAC → SPI START → RDATAC
-       ├─ 设置 RUNNING；等待 ISR 通知，在任务中读取 9 字节帧
-       └─ 封装 BLE 数据；USB 每 5 秒输出 ADS DRDY 诊断统计
+  ├─ 启动 GPIO9 关机监测，初始化队列和封包
+  ├─ ble_tx_task：订阅 → 首发 SELFTEST → 同流转发数据、每 1 s 发合并 STATUS
+  ├─ bmi270_task：I²C ID/配置校验 → INT1 / 轮询 → 六轴和自检
+  ├─ battery_task：校准 ADC → 每 5 秒采样 → 电池自检
+  ├─ ecg_task：等待 ADS 上电 2 s → GPIO/SPI → 硬件与软件 RESET
+  │    → 配置前 ID → 寄存器写入与回读 → OFFSETCAL 150 ms
+  │    → WAKEUP / RDATAC → 配置后 ID → 注册 DRDY ISR
+  │    → 0.5 s 延时 → 使能 DRDY → SDATAC / SPI START / RDATAC
+  │    → 收到下降沿且帧有效则采集，否则每 0.5 s 重试
+  └─ 启动 BLE 广播；不等待任一传感器完成
 ```
 
-远程 START / 寄存器重配置也采用“硬件 START LOW 配置 → 清除旧通知 → 启用 DRDY → SDATAC → SPI START → RDATAC”的顺序。通知由同一个 ECG 任务处理，因此新配置的数据包不会排到控制应答之前。远程 STOP 仍只执行硬件复位，不写寄存器、不发送 SPI 命令；不能仅靠拉低 START 停止已经由命令启动的转换。
+远程 START / 寄存器重配置同样等待配置完成后 0.5 秒再发 SPI START，控制应答先报告「启动中」，不等待无限重试。就绪时先报告 RUNNING，再发送新采集周期的数据。远程 STOP 停止重试，对已初始化的 ADS 执行硬件复位，不写寄存器、不发送 SPI 命令。上电时配置失败则由 ADS 任务约 5 秒后重新配置，不妨碍 BLE、IMU 或电池。
 
 ### 4.3 初始化成功判定
 
@@ -199,7 +221,7 @@ app_main
 1. SPI 总线、寄存器读写或 `OFFSETCAL (0x1A)` 事务失败；
 2. 读取到的设备 ID 不符合 ADS1292R 定义。
 
-可写配置回读不一致会打印 `MISMATCH` 并拒绝初始化；`LOFF_STAT` 和 `GPIO` 的运行时读回值仅打印，不作固定值比较。GPIO11 中断设置、注册、启用或 START pad 回读失败时，采集状态为 FAULT，不假装正常运行。
+可写配置回读不一致会打印 `MISMATCH` 并拒绝初始化；`LOFF_STAT` 和 `GPIO` 的运行时读回值仅打印，不作固定值比较。GPIO11 中断设置失败时，采集状态为 FAULT；START pad 或发送失败则报告失败并继续按 0.5 秒周期重试。
 
 关键启动日志应包括：
 
@@ -209,10 +231,10 @@ ADS1292R register configuration verified
 starting ADS1292R offset calibration: OFFSETCAL (0x1A)
 ADS1292R offset calibration complete; waited 150 ms
 ADS1292R prepared; RDATAC active, START GPIO23=0 ...
-ADS communication check passed
 ADS DRDY ISR registered: GPIO11 falling edge ...
+ADS configuration verified (ID=0x73); first SPI START in 500 ms
 ADS SPI START (0x08) sent; RDATAC (0x10) sent; hardware START GPIO23 drive=LOW pad=0 ...
-ADS first valid frame: source=IRQ status=0xCxxxxx ...
+ADS DRDY + valid frame confirmed (START attempts=..., status=0xCxxxxx)
 ADS DRDY: ... irq_hz=... valid_hz=...
 ```
 
@@ -260,27 +282,25 @@ CH2[23:16]    CH2[15:8]    CH2[7:0]
 
 ### 5.4 采样任务状态机
 
-RDATAC 模式下，DRDY 下降沿表示新数据就绪。GPIO11 ISR 只计数并通知 ECG 任务；任务通过 SPI 产生 72 个时钟读取 `STATUS + CH1 + CH2`，数据读取期间 DIN 保持低（9 个 `0x00` dummy 字节）。DRDY 会在读取的第一个 SCLK 下降沿回高；不能把这个高电平当成新数据就绪信号。
+RDATAC 模式下，DRDY 下降沿表示新数据就绪。GPIO11 ISR 计数、记录 SYSTIMER 微秒时戳并通知 ECG 任务；任务通过 SPI 产生 72 个时钟读取 `STATUS + CH1 + CH2`，数据读取期间 DIN 保持低（9 个 `0x00` dummy 字节）。DRDY 会在读取的第一个 SCLK 下降沿回高；不能把这个高电平当成新数据就绪信号。
 
 ```text
 GPIO11 下降沿 ISR → ECG task notification
     → 读取 9 字节（ads1292r_read_data）
-    → 检查 STATUS 高四位为 1100b
-    → CH2 保留 500 SPS，CH1 10 点块均值为 50 SPS
-    → BLE DATA_V2 → ecg_ble_rx.py 显示、分析和记录
+    → 检查 STATUS 高四位为 1100b、低 13 位为零
+    → CH1/CH2 原始点、逐点 DRDY 序号与时戳 → PC 将 CH1 10 点取均值
+    → BLE DATA v3 → ecg_ble_rx.py 显示、分析和记录
 ```
 
-ADS 只有最新一帧，累计通知不能用于补读旧帧。现有丢样填充策略会标记数据包并累计 dropped_total；USB 的 `valid_hz` 统计真实有效 IRQ 读取，不把填充计为真实采样。
+ADS 只有最新一帧，累计通知不能用于补读旧帧。漏读记录到合并状态及序号缺口，不补造采样。USB 的 `valid_hz` 统计实际有效 IRQ 读取。
 
-等待通知 200 ms 超时后：
-
-- **DRDY HIGH**：不强制 SPI 读数据，发送 DRDY stall 状态并打印统计。
-- **DRDY LOW**：再次检查待处理通知；若仍无通知，可做一次 `POLL` 诊断读取。该诊断帧不作为连续 500 SPS 数据发送，避免把低速探测误当正常心电采集。
-- **STOP / FAULT**：不等待/读取 ADS 数据，正常停止不累计 DRDY 超时。
+启动后 0.5 秒内缺少有效 IRQ 帧时，自检区分「未收到 DRDY」和「收到 DRDY，但无有效帧」。运行中连续 0.5 秒没有有效帧也会进入同一重试流程，并切换采集周期，避免跨中断进行心电分析。不用 DRDY 电平轮询代替下降沿确认。手动 STOP 不计为故障，也不会自动重启。
 
 ### 5.5 BLE 数据和 USB 日志边界
 
 默认整合固件通过 BLE 二进制通知回传 ECG / 呼吸、BMI270、电池、状态和控制应答；包格式详见 [ECG_BLE_RX.md](ECG_BLE_RX.md)。默认 `USB_DEBUG_OUTPUT=0`，USB 仅输出启动和诊断日志，不输出逐帧 `ecg,...` 文本。
+
+各类帧的发送时机、MTU 分片与丢包定位见[数据流、发送时序和丢包](ECG_BLE_RX.md#数据流发送时序和丢包)。
 
 从仓库根目录运行 `python pc/ecg_ble_rx.py` 启动图形界面，或追加 `--cli` 使用命令行。
 
@@ -583,7 +603,7 @@ TI 数据手册：`ZHCS146C / SBAS502C Rev. C`，寄存器映射和字段说明�
 
 ### 7.1 初始化失败：GPIO bit-bang 诊断
 
-如果 `ads1292r_init()` 失败，`app_main()` 会先释放 SPI 驱动占用，然后自动运行 `ads1292r_diag_pins()`。该诊断使用 GPIO bit-bang，不依赖 ESP-IDF SPI 驱动，主要用于区分硬件和驱动问题。
+`ads1292r_diag_pins()` 是低级 GPIO bit-bang 工具，不依赖 ESP-IDF SPI 驱动，主要用于区分硬件和驱动问题。只在专用调试流程中、停止采集且释放 SPI 驱动占用后调用；正式固件不会因 ADS 初始化失败而切换管脚。
 
 诊断会输出：
 
@@ -604,20 +624,19 @@ TI 数据手册：`ZHCS146C / SBAS502C Rev. C`，寄存器映射和字段说明�
 | MISO 始终为低 | 检查 ADS1292R 供电、RESET、CS 和 DOUT 接线 |
 | DRDY 完全不变化 | 检查是否退出复位、时钟/供电是否正常，以及 DRDY 到 GPIO11 的接线 |
 
-初始化失败时固件保持在诊断状态，每 5 秒提示一次；未进入 RUNNING 时 GPIO13 不翻转。
+正式固件初始化失败时上报失败并保持其他任务运行，不自动切换到 bit-bang，以免改变 SPI 管脚复用；需要时使用独立诊断流程。未进入 RUNNING 时 GPIO13 不翻转。
 
 ### 7.2 已初始化但没有数据帧
 
-烧录后查看 `ADS DRDY:` 日志（周期 5 秒，首次超时会提前输出），而不是在 USB 中等 `ecg,...` 文本。字段含义：
+烧录后查看 `ADS DRDY:` 日志（配置成功后周期约 5 秒），而不是在 USB 中等 `ecg,...` 文本。字段含义：
 
 | 字段 | 含义 |
 |---|---|
-| `state` | 采集状态：0 STOPPED、1 RUNNING、2 FAULT |
+| `state` | 采集状态：0 STOPPED、1 RUNNING、2 FAULT、3 STARTING |
 | `GPIO11` / `START GPIO23` / `RESET GPIO0` | ESP 输入 pad 当前电平，不是只打印驱动意图 |
 | `irq_total` / `irq_hz` | ADS GPIO11 真实下降沿 ISR 的累计次数 / 本日志窗口频率 |
-| `spi_reads_total` | SPI 成功读取次数，包含诊断 POLL |
-| `valid_total` / `valid_hz` | STATUS 合法的 IRQ 数据读取次数 / 频率，不含 POLL 和填充 |
-| `poll_total` | 无通知但 DRDY LOW 时进行的成功诊断读取次数，不代表 IRQ 验证通过 |
+| `spi_reads_total` | SPI 成功读取次数（由 DRDY 触发） |
+| `valid_total` / `valid_hz` | STATUS 合法的 IRQ 数据读取次数 / 频率，不补点 |
 | `timeouts_total` / `spi_errors_total` / `invalid_total` | 通知等待超时 / SPI 失败 / STATUS 非法次数 |
 | `last_status` | 最近一次读出的 24 位 STATUS；未读过时为 0 |
 
@@ -626,16 +645,16 @@ TI 数据手册：`ZHCS146C / SBAS502C Rev. C`，寄存器映射和字段说明�
 **硬件 START 版本实测（2026-10-08，修改前）**：GPIO11 ISR 注册成功，ESP START / RESET pad 均为高，但首次超时及后续统计仍为 `irq_total=0`、`spi_reads_total=0`。首次超时出现在 BMI270 注册 handler 之前，因此不能把这次无数据直接归因于 BMI270 后续注册覆盖 ADS 中断。本次按要求改为 SPI START 命令模式，硬件 START 始终保持低，实板结果尚待烧录验证；引脚和默认寄存器保持不变。若仍无 DRDY，继续确认 ADS 实际 START / RESET 电平及 CLKSEL / CLK 时钟来源。`CONFIG2.CLK_EN` 只控制内部时钟是否输出到 CLK，不负责选择内部／外部时钟；使用内部时钟要求硬件 CLKSEL 为高，未确认连接前不自动修改时钟设置。
 
 - **GPIO11 HIGH、irq_total 不增长、spi_reads_total=0**：ESP 未观察到新数据就绪，尚不能判定是 ADS 未转换还是 DRDY 连接问题；结合 ADS 侧 START / DRDY / 时钟和供电测量继续区分。
-- **GPIO11 LOW、irq_total 不增长、poll_total 增长**：数据可能已准备好，但没有相应任务通知；重点检查 ISR 配置错误日志和中断链路。POLL 不能证明正常采集。
+- **GPIO11 LOW、irq_total 不增长**：检查 DRDY 是否卡低，以及 GPIO 中断配置与走线，静态低电平不能证明连续采集。
 - **irq_total 增长、spi_errors_total 增长**：收到 IRQ，但 SPI 数据事务失败。
-- **spi_reads_total 增长、invalid_total 增长**：事务完成但 STATUS 不以 `0xC` 开头，需要核对 SPI / 读帧时序。
+- **spi_reads_total 增长、invalid_total 增长**：事务完成但 STATUS 固定位不符，需要核对 SPI / 读帧时序。
 - **irq_hz 和 valid_hz 接近 500**：ESP 侧采集基本符合当前数据率目标；仍需验证 BLE 实收率与丢样。
 
 `GPIO isr service already installed` 如果对应返回 `ESP_ERR_INVALID_STATE`，表示共享服务已存在；每个 GPIO 仍需独立注册 handler。当前 ADS 对每一步的真实失败都会单独打印错误，不再静默继续采集。
 
 ### 7.3 有数据但需要验证吞吐量
 
-USB 首个有效数据提示为 `ADS first valid frame: source=IRQ ...`。`source=POLL` 仅表示诊断读取，不是连续采集验收。
+USB 首个有效数据提示为 `ADS DRDY + valid frame confirmed`。一帧有效不代表持续采样率合格，还要检查后续数据。
 
 进一步检查 `pc/ecg_ble_rx.py` 的 ECG / 呼吸 / IMU 接收率、状态包 `dropped_total` / `bad_frames`、序号与时间连续性，并结合示波器或逻辑分析仪核对 GPIO11 DRDY 周期。目标采样率和寄存器回读不能替代实测，USB IRQ 正常也不等于 BLE 无丢包。
 
@@ -652,6 +671,7 @@ USB 首个有效数据提示为 `ADS first valid frame: source=IRQ ...`。`sourc
 | `firmware/main/bmi270_driver.c` / `.h` | BMI270 I²C、INT1、六轴数据与温度 |
 | `firmware/main/bmi270_sensorapi/` | 实际参与编译的 Bosch BMI270 SensorAPI，[许可](reference/BMI270-LICENSE.txt) |
 | `firmware/main/battery_adc.c` / `.h` | GPIO2 电池分压 ADC 驱动 |
+| `firmware/main/board_selftest.c` / `.h` | 各任务独立发布自检结果，BLE TX 汇总快照 |
 | `firmware/main/power_shutdown.c` / `.h` | GPIO9 锁定关机和无唤醒源深度睡眠 |
 | `firmware/sdkconfig.defaults` | ESP32-H2、Flash、BLE 和 USB Serial/JTAG 默认配置 |
 | `pc/ecg_ble_rx.py` | 电脑端 BLE 接收器 |

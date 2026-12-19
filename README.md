@@ -29,6 +29,8 @@ idf.py -C firmware -p COMx flash monitor
 
 目标芯片和板级默认配置在 [`firmware/sdkconfig.defaults`](firmware/sdkconfig.defaults)；本地生成的 `firmware/sdkconfig` 与 `firmware/build/` 不纳入 Git。
 
+合并烧录镜像位于 [`firmware/ECG-H2_firmware_merged.bin`](firmware/ECG-H2_firmware_merged.bin)，可用 [WelinkLab Flasher](https://flasher.welinklab.com/) 选择 ESP32-H2、添加该镜像并从 `0x0` 开始烧录。PC 端已打包程序见 `pc/dist/ECG-H2.exe`；源码构建和网页烧录步骤见[固件指南](docs/firmware.md)。
+
 ## 运行电脑端
 
 在启用蓝牙的电脑上，从仓库根目录执行：
