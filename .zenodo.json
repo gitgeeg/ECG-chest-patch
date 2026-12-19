@@ -1,6 +1,6 @@
 {
-  "title": "ECG-H2 Open Hardware Chest Patch: Hardware Design and Firmware",
-  "description": "ECG-H2 第一版，供科研与实验验证使用。包含 ESP32-H2 固件、PC 端 BLE 接收器源码和 LCSC EDA PCB 工程文件。遇到问题，欢迎提交 GitHub Issue 或加入 QQ 群 546926675。",
+  "title": "Open-Hardware ECG Chest Patch: Hardware Design and Firmware",
+  "description": "<p>ECG-H2 第一版，供科研与实验验证使用。</p>\n<ul>\n<li><code>gitgeeg/ECG-chest-patch-V1.0.zip</code> 包含 ESP32-H2 固件、引导程序、分区表和烧录说明，以及 PC 端 BLE 接收器源码和 Python 依赖清单。</li>\n<li><code>pcb[立创 eda].epro2</code> 为 PCB 制版文件。</li>\n<li>注：第三方 BMI270 API 按 BSD-3-Clause 授权。</li>\n</ul>\n<p>遇到问题，欢迎<a href=\"https://github.com/gitgeeg/ECG-chest-patch/issues\">提交 Issue</a>或加入 QQ 群 <strong>546926675</strong>。<br>项目主体许可证：Creative Commons Attribution Non Commercial Share Alike 4.0 International</p>",
   "creators": [
     {
       "name": "Geng, Zian",
@@ -9,8 +9,8 @@
   ],
   "license": "cc-by-nc-sa-4.0",
   "upload_type": "other",
-  "publication_date": "2026-12-14",
-  "version": "V1.0",
+  "publication_date": "2026-12-20",
+  "version": "V1.1",
   "keywords": [
     "ECG",
     "respiration",
@@ -23,9 +23,14 @@
   ],
   "related_identifiers": [
     {
-      "identifier": "https://github.com/gitgeeg/ECG-chest-patch/tree/V1.0",
+      "identifier": "https://github.com/gitgeeg/ECG-chest-patch/tree/V1.1",
       "relation": "isSupplementTo",
       "resource_type": "software"
+    },
+    {
+      "identifier": "https://doi.org/10.5281/zenodo.25188781",
+      "relation": "isVersionOf",
+      "resource_type": "other"
     },
     {
       "identifier": "https://oshwhub.com/git-key/project_arvzjdvd",

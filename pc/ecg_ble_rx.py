@@ -310,6 +310,11 @@ class Sink:
         self.next_seq = None
         self.next_edge = None
         self.missing_edges = 0
+        self.device_time_gaps = 0
+        self.device_pause_us = 0
+        self.last_timed_mono_us = None
+        self.last_timed_rate = None
+        self.timed_config_mismatch = None
         self.clock_sync = None
         self.origin_us = None
         self.timed_config = None
@@ -619,6 +624,21 @@ class Sink:
                 self._break()
                 self.log.write('GAP', timestamp, seq=seq, device_ts_us=mono,
                                note={'missing_drdy_sequences': gap, 'expected_seq': self.next_edge})
+            elif self.last_timed_mono_us is not None:
+                expected_us = round(1_000_000 / (self.last_timed_rate or rate))
+                elapsed_us = mono - self.last_timed_mono_us
+                if elapsed_us <= 0 or elapsed_us > max(expected_us * 3, 20_000):
+                    pause_us = max(0, elapsed_us - expected_us)
+                    self.device_time_gaps += 1
+                    self.device_pause_us += pause_us
+                    self._break()
+                    self.log.write('GAP', timestamp, seq=seq, sample_index=self.edge_index,
+                                   device_ts_us=mono,
+                                   note={'device_time_gap_us': pause_us,
+                                         'elapsed_us': elapsed_us,
+                                         'expected_sample_us': expected_us,
+                                         'reason': ('device_clock_regression' if elapsed_us <= 0
+                                                    else 'acquisition_pause_without_sequence_gap')})
         self.next_edge = (seq + count) & 0xFFFFFFFF
         self._set_stream_rate(rate)
         if self.timed_config != (revision, epoch):
@@ -630,6 +650,21 @@ class Sink:
             self.origin_us = mono
         known = (self.control_known and (revision, epoch) == (self.device_revision, self.device_epoch)
                  and self.device_state not in ctl.NOT_RUNNING)
+        stream_config = (revision, epoch)
+        expected_config = (self.device_revision, self.device_epoch)
+        if self.control_known and stream_config != expected_config:
+            if self.timed_config_mismatch != stream_config:
+                self.log.write('CONFIG_MISMATCH', timestamp,
+                               device_revision=revision, device_epoch=epoch,
+                               note={'stream_configuration': stream_config,
+                                     'control_configuration': expected_config,
+                                     'raw_samples_saved': True,
+                                     'derived_values_suppressed': True})
+                self.timed_config_mismatch = stream_config
+            self.control_message = (f'配置不一致：数据 epoch {epoch}，读取到 epoch '
+                                    f'{self.device_epoch}；原始数据保留，派生数据暂停')
+        elif known:
+            self.timed_config_mismatch = None
         if not known:
             self._break()
         ecg_ok = known and not flags & 0x0B and self.device_registers[5] & 0x8F == 0
@@ -673,6 +708,8 @@ class Sink:
                                ch1_filter_revision=r.filter_revision, ch1_valid=int(r.valid))
                     self.blocks += 1
             self.log.write('SAMPLE', timestamp, **row)
+        self.last_timed_mono_us = mono + offsets[-1]
+        self.last_timed_rate = rate
         self.edge_index += count
         self.samples += count
         self.last_flags = flags
@@ -941,6 +978,8 @@ class Sink:
                     'resp_processing_mode': self.respiration_configuration()['mode'],
                     'timed_stream_seen': self.timed_stream_seen,
                     'origin_us': self.origin_us, 'missing_edges': self.missing_edges,
+                    'device_time_gaps': self.device_time_gaps,
+                    'device_pause_us': self.device_pause_us,
                     'imu_fresh': imu_fresh, 'imu': dict(self.last_imu) if self.last_imu else None,
                     'imu_samples': self.imu_samples, 'imu_lost_packets': self.imu_lost_packets,
                     'last_flags': self.last_flags, 'battery_mv': battery, 'usage': usage,
@@ -963,6 +1002,8 @@ class Sink:
                 self.log.close({'ecg_samples': self.samples, 'resp_samples': self.blocks,
                                 'lost_blocks': self.lost_blocks, 'crc_errors': self.parser.crc_errors,
                                 'missing_drdy_sequences': self.missing_edges,
+                                'device_time_gaps': self.device_time_gaps,
+                                'device_pause_us': self.device_pause_us,
                                 'r_peaks': self.r_tracker.total, 'breath_peaks': self.b_tracker.total,
                                 'imu_samples': self.imu_samples, 'imu_lost_packets': self.imu_lost_packets,
                                 'malformed': self.parser.malformed, 'notifications': self.notifications})
@@ -1199,6 +1240,7 @@ def cli_line(snapshot):
             f"pNN50 {number(m.get('pnn50_pct'), 1, '%')}  "
             f"ADC CH1/2 {usage}  {imu_text}  ECG 丢块 {snapshot['lost_blocks']}  "
             f"DRDY 序号缺 {snapshot['missing_edges']}  "
+            f"采集暂停 {snapshot['device_time_gaps']} 次 / {snapshot['device_pause_us'] / 1e6:.1f} s  "
             f"IMU 丢包 {snapshot['imu_lost_packets']}  CRC {snapshot['crc_errors']}  {leads}"
             f" | 自检：{'；'.join(selftest_lines(snapshot))}")
 
@@ -1658,7 +1700,7 @@ def create_window(start=True, worker_factory=BleThread):
             for button in (self.register_button, self.device_start_button, self.device_stop_button):
                 button.setEnabled(can_remote)
             self.control_label.setText(snap['control_message'])
-            self.control_label.setStyleSheet('color:#fbbf24;' if any(w in snap['control_message'] for w in ('失败', '超时', '未发送')) else 'color:#92aecf;')
+            self.control_label.setStyleSheet('color:#fbbf24;' if any(w in snap['control_message'] for w in ('失败', '超时', '未发送', '配置不一致', '暂停')) else 'color:#92aecf;')
             if self.register_dialog is not None:
                 self.register_controls[1].setEnabled(can_remote and snap['device']['rate_control'])
                 self.register_query_button.setEnabled(can_remote)
@@ -1774,6 +1816,7 @@ def create_window(start=True, worker_factory=BleThread):
                 f'DRDY 丢样 {status.get("dropped_total", "--")} / 坏帧 {status.get("bad_frames", "--")}',
                 f'传输丢块 {snap["lost_blocks"]} / CRC 错误 {snap["crc_errors"]} / 格式错误 {snap["malformed"]}',
                 f'DRDY 序号缺口（采集或传输） {snap["missing_edges"]}',
+                f'设备时间间断 {snap["device_time_gaps"]} 次 / {snap["device_pause_us"] / 1e6:.3f} 秒',
                 f'采集 {snap["samples"]} ECG 点 / {snap["blocks"]} 呼吸点',
             ])
             lines.append(f'IMU 已收 {snap["imu_samples"]} 包 / 序号缺 {snap["imu_lost_packets"]} 包')

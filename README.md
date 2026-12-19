@@ -1,6 +1,6 @@
 # ECG-H2
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25188782.svg)](https://doi.org/10.5281/zenodo.25188782) [![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg)](LICENSE)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25188781.svg)](https://doi.org/10.5281/zenodo.25188781) [![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg)](LICENSE)
 
 基于 ESP32-H2、ADS1292R 和 BMI270 的心电、呼吸与体动采集工程。固件通过 BLE 广播 `ECG-H2`；电脑端逐点保存原始 ADC，默认对呼吸通道执行 FIR 抗混叠后 10 倍抽取，并支持全速调试、实时分析、设备控制及 CSV 保存。USB Serial/JTAG 用于烧录和诊断日志。
 
@@ -59,5 +59,5 @@ python pc/ecg_ble_rx.py --cli
 
 - 本项目原创的固件、PC 端代码、PCB 工程和文档按 [CC BY-NC-SA 4.0](LICENSE) 发布：允许署名和以相同方式共享，但不得用于商业用途。
 - `firmware/main/bmi270_sensorapi/` 中的 Bosch Sensortec BMI270 API 受其 BSD-3-Clause 许可证约束，见 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) 和 [`docs/reference/BMI270-LICENSE.txt`](docs/reference/BMI270-LICENSE.txt)。
-- V1.0 的长期归档和引用 DOI：[`10.5281/zenodo.25188782`](https://doi.org/10.5281/zenodo.25188782)。引用信息见 [`CITATION.cff`](CITATION.cff)。
+- V1.0 固定版本归档 DOI：[`10.5281/zenodo.25188782`](https://doi.org/10.5281/zenodo.25188782)。项目的最新版本 DOI：[`10.5281/zenodo.25188781`](https://doi.org/10.5281/zenodo.25188781)，引用信息见 [`CITATION.cff`](CITATION.cff)。
 - 本项目为第一版科研与实验验证用途，不是医疗器械，不用于临床诊断或治疗。遇到问题请[提交 Issue](https://github.com/gitgeeg/ECG-chest-patch/issues)，或加入 QQ 群 **546926675**。

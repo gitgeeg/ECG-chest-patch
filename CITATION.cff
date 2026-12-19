@@ -1,16 +1,16 @@
 cff-version: 1.2.0
-message: "If you use ECG-H2 in your research, please cite this release."
-title: "ECG-H2 Open Hardware Chest Patch: Hardware Design and Firmware"
+message: "If you use ECG-H2 in your research, please cite this project. This DOI always resolves to the latest release."
+title: "Open-Hardware ECG Chest Patch: Hardware Design and Firmware"
 type: software
 authors:
   - family-names: Geng
     given-names: Zian
     orcid: "https://orcid.org/0009-0007-0224-3021"
-version: "V1.0"
-date-released: 2026-12-14
+version: "V1.1"
+date-released: 2026-12-20
 repository-code: "https://github.com/gitgeeg/ECG-chest-patch"
-url: "https://doi.org/10.5281/zenodo.25188782"
-doi: "10.5281/zenodo.25188782"
+url: "https://doi.org/10.5281/zenodo.25188781"
+doi: "10.5281/zenodo.25188781"
 license: "CC-BY-NC-SA-4.0"
 keywords:
   - ECG
@@ -20,6 +20,10 @@ keywords:
   - ADS1292R
   - BMI270
   - BLE
+  - open hardware
 abstract: >-
-  Open hardware chest patch for experimental ECG, respiration, and motion
-  acquisition using ESP32-H2, ADS1292R, and BMI270.
+  ECG-H2 V1.1 is an open-hardware chest patch for experimental ECG,
+  respiration, and motion acquisition using ESP32-H2, ADS1292R, and BMI270.
+  The project includes firmware, PC-side BLE receiver software, and the PCB
+  design. The BMI270 third-party API is distributed under BSD-3-Clause; the
+  project is licensed under CC BY-NC-SA 4.0.
